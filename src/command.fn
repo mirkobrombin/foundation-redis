@@ -1,7 +1,6 @@
 package redis
 
 import octets
-import reals
 import std.concurrent
 import std.format
 
@@ -48,7 +47,7 @@ methods Command {
 
     // Returns the command with a number added that may have a fraction.
     fn Real(self, value f64) Command {
-        self.Data(octets.FromText(reals.Shortest(value)))
+        self.Data(octets.FromText(realText(value)))
     }
 
     // Returns the command as one that the server may take any time to answer,

@@ -46,7 +46,7 @@ methods Value {
         match self {
             Data(value): .Some(value.Copy())
             Integer(value): .Some(octets.FromText(format.I64(value)))
-            Real(value): .Some(octets.FromText(reals.Shortest(value)))
+            Real(value): .Some(octets.FromText(realText(value)))
             _: .None
         }
     }
@@ -110,4 +110,12 @@ fn copyValue(value Value) Value {
         Map(items): .Map(items = copyValues(items))
         Fault(reason): .Fault(reason = text.Copy(reason))
     }
+}
+
+// Writes a number in the shortest way that reads back the same, or as `inf`,
+// `-inf` or `nan`.
+fn realText(value f64) String {
+    const words = reals.Shortest(value)
+    if words != "" return words
+    reals.General(value, 17)
 }

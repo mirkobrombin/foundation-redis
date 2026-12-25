@@ -243,7 +243,7 @@ test "answers of all kinds are read" {
     expect(read("*3\r\n:1\r\n*-1\r\n$-1\r\n") == "[1 null null]")
     expect(read("%1\r\n+a\r\n~2\r\n#t\r\n#f\r\n") == "{a [yes no]}")
     expect(read("*2\r\n,2.5\r\n,1e3\r\n") == "[2.5. 1000.]")
-    expect(read(",-inf\r\n") != "bad" && read("$0\r\n\r\n") == "")
+    expect(read(",-inf\r\n") == "-inf." && read("$0\r\n\r\n") == "")
     expect(read("=8\r\ntxt:abcd\r\n") == "abcd")
     expect(read("!5\r\nERR x\r\n") == "!ERR x")
     expect(read("(123456789012345678901\r\n") == "123456789012345678901")
