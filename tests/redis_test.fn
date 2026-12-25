@@ -4,6 +4,7 @@ import fakeserver
 import octets
 import std.format
 import std.text
+import std.time
 import vec
 
 fn started($script fakeserver.Script) fakeserver.Server {
@@ -89,6 +90,24 @@ test "commands are answered" {
     }
     expect(wasThere && failed(client, Of("NOPE")) == "ERR unknown command")
     expect($Done.wait() == "")
+}
+
+test "a client goes at once" {
+    var script = welcome()
+    script.ExpectText("*1\r\n$4\r\nPING\r\n")
+    script.SendText("+PONG\r\n")
+    script.ExpectText("more")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const from = time.MonotonicNow().Nanoseconds()
+    expect(pingOnce(Port) == "PONG")
+    // The server waits for more, but nothing comes.
+    expect($Done.wait() != "")
+    expect(time.MonotonicNow().Nanoseconds() - from < 3000000000)
+}
+
+fn pingOnce(port u64) String {
+    const client = Open(configOf(port))
+    textOf(did(client, Of("PING")))
 }
 
 test "the client says who it is" {

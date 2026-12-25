@@ -34,23 +34,9 @@ fn Reason(error Error) String {
 fn copyError(error Error) Error {
     match error {
         Server(reason): .Server(reason = text.Copy(reason))
-        Network(reason): .Network(reason = copyReason(reason))
+        Network(reason): .Network(reason = stream.CopyError(reason))
         Protocol: .Protocol
         Unusable: .Unusable
-    }
-}
-
-fn copyReason(reason stream.Error) stream.Error {
-    match reason {
-        InvalidAddress: .InvalidAddress
-        ResolveFailed: .ResolveFailed
-        Refused: .Refused
-        Closed: .Closed
-        Cancelled: .Cancelled
-        Timeout: .Timeout
-        TooLarge: .TooLarge
-        Io: .Io
-        Secure(words): .Secure(reason = text.Copy(words))
     }
 }
 

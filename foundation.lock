@@ -1,10 +1,10 @@
 format foundation.lock/v1
-root redis 0.1.0
+root redis 0.1.1
 target linux
 package fakeserver 0.1.0 sha256:276568adad27cfdb34d03ada936efe1e84268900c3e2289c71d5cb9064601a50 registry foundation
 package octets 0.1.2 sha256:6fbd7d2185dda3d364a6ca64c6ab3f44ce1077075bf66ac3a1ce788deb78768f registry foundation
 package reals 0.1.5 sha256:d3367b4b3f477dd2f021b2acf5dca46ae6a6b8dfa79ae07d300cbed926de5551 registry foundation
-package stream 0.1.1 sha256:a8a91b4976ff61ff2d99febf7757dcf3a7ee24d53e1bee07549562fd41deb986 registry foundation
+package stream 0.1.3 sha256:f27ccf241f1a2203a3ed4406191dfc427f589033f63f31b55039e88237126ae4 registry foundation
 package tls 0.1.0 sha256:5dbdf9d5e87083e96e543a604826eb642974df8af881ac3ad29118c5a50aaecb registry foundation
 package uri 0.1.2 sha256:576b33751358ddda25baa3250e7fbb992407075a995c48ec2b6d9c817f774135 registry foundation
 package vec 0.1.2 sha256:d3f87c28a62a2be4ccf9c9dbb637aad12b27d923450e8034c75cec920a8a9dc9 registry foundation
