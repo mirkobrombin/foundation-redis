@@ -1,0 +1,113 @@
+package redis
+
+import octets
+import reals
+import std.format
+import std.parse
+import std.text
+import vec
+
+// What a server answers.
+enum Value {
+    // There is nothing, such as for a key that does not exist.
+    Null
+    // Is true or false.
+    Bool(value bool)
+    // Is a whole number.
+    Integer(value i64)
+    // Is a number with a fraction, such as a score.
+    Real(value f64)
+    // Is any bytes, or a word such as `OK`.
+    Data(value octets.Octets)
+    // Holds values in a row, also those of a set.
+    List(items vec.Vec<Value>)
+    // Holds keys and values in turn.
+    Map(items vec.Vec<Value>)
+    // Tells what went wrong with one of several commands.
+    Fault(reason String)
+}
+
+methods Value {
+    // Returns the same value once more.
+    fn Copy(self) Value {
+        copyValue(self)
+    }
+
+    // Tells whether there is nothing.
+    fn IsNull(self) bool {
+        match self {
+            Null: true
+            _: false
+        }
+    }
+
+    // Returns the bytes. A number gives its digits.
+    fn Data(self) Option<octets.Octets> {
+        match self {
+            Data(value): .Some(value.Copy())
+            Integer(value): .Some(octets.FromText(format.I64(value)))
+            Real(value): .Some(octets.FromText(reals.Shortest(value)))
+            _: .None
+        }
+    }
+
+    // Returns the bytes as text, when they are UTF-8.
+    fn Text(self) Option<String> {
+        const data = self.Data() else {
+            return .None
+        }
+        data.Text()
+    }
+
+    // Returns a whole number, also when it came as text.
+    fn Integer(self) Option<i64> {
+        match self {
+            Integer(value): .Some(value)
+            Bool(value): .Some(1 if value else 0)
+            Data(value): integerOf(value.Text())
+            _: .None
+        }
+    }
+
+    // Returns the values of a list, or keys and values in turn.
+    fn Items(self) Option<vec.Vec<Value>> {
+        match self {
+            List(items): .Some(copyValues(items))
+            Map(items): .Some(copyValues(items))
+            _: .None
+        }
+    }
+}
+
+fn integerOf(words Option<String>) Option<i64> {
+    match words {
+        None: .None
+        Some(held): {
+            const out = parse.I64(held) else {
+                return .None
+            }
+            .Some(out)
+        }
+    }
+}
+
+fn copyValues(items vec.Vec<Value>) vec.Vec<Value> {
+    var out = vec.New<Value>()
+    items.Each(fn(at usize, one Value) void capture(&out) {
+        out.Push(copyValue(one))
+    })
+    out
+}
+
+fn copyValue(value Value) Value {
+    match value {
+        Null: .Null
+        Bool(held): .Bool(value = held)
+        Integer(held): .Integer(value = held)
+        Real(held): .Real(value = held)
+        Data(held): .Data(value = held.Copy())
+        List(items): .List(items = copyValues(items))
+        Map(items): .Map(items = copyValues(items))
+        Fault(reason): .Fault(reason = text.Copy(reason))
+    }
+}

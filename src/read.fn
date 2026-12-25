@@ -1,0 +1,265 @@
+package redis
+
+import octets
+import reals
+import std.parse
+import vec
+
+// Finds the end of an answer that comes in parts, without going over any part
+// twice. Values need no nesting here: a list only adds to those that are left.
+struct scanner {
+    // Tells how far it came, from the first unread byte on.
+    at usize
+    left u64
+}
+
+// Tells how an answer stands.
+enum progress {
+    Whole
+    Short
+    Damaged
+}
+
+fn newScanner() scanner {
+    scanner { at = 0 left = 1 }
+}
+
+methods scanner {
+    // Goes on, given the bytes and where the answer starts in them.
+    fn scan(&self, data octets.Octets, from usize) progress {
+        while self.left > 0 {
+            const state = self.step(data, from + self.at)
+            if state != .Whole return state
+        }
+        .Whole
+    }
+
+    // Goes over one value, or over the start of a list.
+    fn step(&self, data octets.Octets, start usize) progress {
+        const end = data.Find(10, start) else {
+            return .Short
+        }
+        const kind = data.At(start)
+        var size = end + 1 - start
+        var more u64 = 0
+        if hasCount(kind) {
+            const line = data.Part(start + 1, larger(end, start + 2) - 1)
+            const count = countOf(line) else {
+                return .Damaged
+            }
+            if isBlock(kind) {
+                if count > 1073741824 return .Damaged
+                if !isNothing(line) {
+                    size += usize.From(count) + 2
+                }
+            } else {
+                more = count * timesOf(kind)
+            }
+        }
+        if start + size > data.Len() return .Short
+        self.at += size
+        self.left += more
+        // Notes come before a value and are none themselves.
+        if kind != 124 {
+            self.left -= 1
+        }
+        .Whole
+    }
+}
+
+fn hasCount(kind u64) bool {
+    isBlock(kind) || isSequence(kind) || kind == 124
+}
+
+// A dollar, an equals sign, or an exclamation mark.
+fn isBlock(kind u64) bool {
+    kind == 36 || kind == 61 || kind == 33
+}
+
+// Maps and notes have two values for each entry.
+fn timesOf(kind u64) u64 {
+    if kind == 37 || kind == 124 return 2
+    1
+}
+
+fn isNothing(line octets.Octets) bool {
+    line.Len() > 0 && line.At(0) == 45
+}
+
+// Reads a count, for which -1 is nothing.
+fn countOf(line octets.Octets) Option<u64> {
+    const value = integerOf(line.Text()) else {
+        return .None
+    }
+    if value == -1 return .Some(0)
+    if value < 0 || value > 4294967296 return .None
+    .Some(octets.Unsigned(value))
+}
+
+fn larger(left usize, right usize) usize {
+    if left > right return left
+    right
+}
+
+// Reads one value from bytes that are all there.
+struct reader {
+    data octets.Octets
+    at usize
+    isPush bool
+}
+
+// A value, and whether nobody asked for it.
+struct answer {
+    value Value
+    isPush bool
+}
+
+fn readValue($data octets.Octets) Option<answer> {
+    var reader = reader { data = data at = 0 isPush = false }
+    const found = reader.value(0) else {
+        return .None
+    }
+    if reader.at != reader.data.Len() return .None
+    .Some(answer { value = found isPush = reader.isPush })
+}
+
+methods reader {
+    // Returns the rest of the line, and goes behind it.
+    fn line(&self) Option<String> {
+        const end = self.data.Find(10, self.at) else {
+            return .None
+        }
+        if end == self.at || self.data.At(end - 1) != 13 return .None
+        const out = self.data.Part(self.at, end - 1).Text()
+        self.at = end + 1
+        out
+    }
+
+    fn number(&self) Option<i64> {
+        const line = self.line() else {
+            return .None
+        }
+        integerOf(.Some(line))
+    }
+
+    fn value(&self, depth i32) Option<Value> {
+        if self.at >= self.data.Len() || depth > 64 return .None
+        const kind = self.data.At(self.at)
+        self.at += 1
+        // An attribute is a map of notes before the value itself.
+        if kind == 124 {
+            const count = self.number() else {
+                return .None
+            }
+            const notes = self.items(octets.Unsigned(count) * 2, depth) else {
+                return .None
+            }
+            discard notes
+            return self.value(depth)
+        }
+        if isSequence(kind) return self.sequence(kind, depth)
+        self.single(kind)
+    }
+
+    // Reads `*`, `~`, `>` and `%`.
+    fn sequence(&self, kind u64, depth i32) Option<Value> {
+        const line = self.line() else {
+            return .None
+        }
+        const words = octets.FromText(line)
+        const count = countOf(words) else {
+            return .None
+        }
+        if isNothing(words) return .Some(.Null)
+        if kind == 62 && depth == 0 {
+            self.isPush = true
+        }
+        const items = self.items(count * timesOf(kind), depth) else {
+            return .None
+        }
+        if kind == 37 return .Some(.Map(items = items))
+        .Some(.List(items = items))
+    }
+
+    fn items(&self, count u64, depth i32) Option<vec.Vec<Value>> {
+        var out = vec.New<Value>()
+        var left = count
+        while left > 0 {
+            const one = self.value(depth + 1) else {
+                return .None
+            }
+            out.Push($one)
+            left -= 1
+        }
+        .Some(out)
+    }
+
+    fn single(&self, kind u64) Option<Value> {
+        if isBlock(kind) return self.block(kind)
+        const line = self.line() else {
+            return .None
+        }
+        if kind == 43 || kind == 40 {
+            return .Some(.Data(value = octets.FromText(line)))
+        }
+        if kind == 45 return .Some(.Fault(reason = line))
+        scalarOf(kind, line)
+    }
+
+    // Reads bytes whose number stands before them.
+    fn block(&self, kind u64) Option<Value> {
+        const count = self.number() else {
+            return .None
+        }
+        if count == -1 return .Some(.Null)
+        if count < 0 || count > 1073741824 return .None
+        const size = usize.From(octets.Unsigned(count))
+        if self.data.Len() - self.at < size + 2 return .None
+        const end = self.at + size
+        if self.data.Big(end, 2) != 3338 return .None
+        var from = self.at
+        // Text with a format, such as `txt:`, before it.
+        if kind == 61 && size >= 4 {
+            from += 4
+        }
+        const data = self.data.Part(from, end)
+        self.at = end + 2
+        if kind != 33 return .Some(.Data(value = data))
+        const reason = data.Text() else {
+            return .Some(.Fault(reason = "the server failed"))
+        }
+        .Some(.Fault(reason = reason))
+    }
+}
+
+fn isSequence(kind u64) bool {
+    kind == 42 || kind == 126 || kind == 62 || kind == 37
+}
+
+// Reads what stands in one line.
+fn scalarOf(kind u64, line String) Option<Value> {
+    if kind == 58 return wholeOf(line)
+    if kind == 44 return realOf(line)
+    if kind == 95 && line == "" return .Some(.Null)
+    if kind != 35 return .None
+    if line == "t" return .Some(.Bool(value = true))
+    if line == "f" return .Some(.Bool(value = false))
+    .None
+}
+
+fn wholeOf(line String) Option<Value> {
+    const value = parse.I64(line) else {
+        return .None
+    }
+    .Some(.Integer(value = value))
+}
+
+fn realOf(line String) Option<Value> {
+    const endless = reals.FromBits(9218868437227405312)
+    if line == "inf" return .Some(.Real(value = endless))
+    if line == "-inf" return .Some(.Real(value = -endless))
+    const value = parse.F64(line) else {
+        return .None
+    }
+    .Some(.Real(value = value))
+}

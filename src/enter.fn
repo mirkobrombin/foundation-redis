@@ -1,0 +1,145 @@
+package redis
+
+import octets
+import std.text
+import stream
+
+// A stream, and what the server has answered.
+struct asked {
+    line own stream.Stream
+    value Value
+}
+
+// Connects, and says who the client is.
+task enterServer($config Config) Result<own stream.Stream, Error> {
+    var target = stream.To(config.Host, config.Port)
+    target.Timeout = config.Timeout
+    target.Secure = copySecure(config.Secure)
+    const dialing = stream.Dial($target)
+    const dialed = $dialing.wait()
+    const start = dialed else reason {
+        return .Err(.Network(reason = reason))
+    }
+    const hello = helloOf(config)
+    const greeting = spawn askPlain($start, $hello)
+    const greeted = $greeting.wait()
+    const met = greeted else reason {
+        return .Err(reason)
+    }
+    const asked { line as first value } = met
+    var current = first
+    const reason = faultOf(value)
+    if isOld(reason) {
+        // Servers before version 6 do not know `HELLO`.
+        const naming = spawn enterOld($current, config.Copy())
+        const named = $naming.wait()
+        const next = named else problem {
+            return .Err(problem)
+        }
+        current = next
+    } else {
+        const words = reason else {
+            const choosing = spawn choose($current, config.Database)
+            const chosen = $choosing.wait()
+            return chosen
+        }
+        return .Err(.Server(reason = words))
+    }
+    const choosing = spawn choose($current, config.Database)
+    const chosen = $choosing.wait()
+    chosen
+}
+
+fn isOld(reason Option<String>) bool {
+    match reason {
+        Some(words): text.StartsWith(words, "ERR unknown command") ||
+            text.StartsWith(words, "NOPROTO")
+        None: false
+    }
+}
+
+fn helloOf(config Config) Command {
+    const hello = Of("HELLO").Integer(3)
+    if config.Password == "" return hello
+    hello.Text("AUTH").Text(userOf(config)).Text(config.Password)
+}
+
+fn userOf(config Config) String {
+    if config.User == "" return "default"
+    text.Copy(config.User)
+}
+
+task enterOld(
+    $from own stream.Stream,
+    $config Config
+) Result<own stream.Stream, Error> {
+    if config.Password == "" return .Ok(from)
+    var command = Of("AUTH")
+    if config.User != "" {
+        const named = command.Text(config.User)
+        command = named
+    }
+    const whole = command.Text(config.Password)
+    const asking = spawn askGood($from, $whole)
+    const done = $asking.wait()
+    done
+}
+
+task choose(
+    $from own stream.Stream,
+    database u64
+) Result<own stream.Stream, Error> {
+    if database == 0 return .Ok(from)
+    const command = Of("SELECT").Integer(octets.Signed(database))
+    const asking = spawn askGood($from, $command)
+    const done = $asking.wait()
+    done
+}
+
+// Sends a command that must not fail.
+task askGood(
+    $from own stream.Stream,
+    $command Command
+) Result<own stream.Stream, Error> {
+    const asking = spawn askPlain($from, $command)
+    const done = $asking.wait()
+    const answer = done else reason {
+        return .Err(reason)
+    }
+    const asked { line value } = answer
+    const reason = faultOf(value) else {
+        return .Ok(line)
+    }
+    .Err(.Server(reason = reason))
+}
+
+// Sends a command and waits for its answer, before there are other tasks.
+task askPlain(
+    $from own stream.Stream,
+    $command Command
+) Result<asked, Error> {
+    var data = octets.New()
+    command.write(&data)
+    const writing = from.Write($data)
+    const written = $writing.wait()
+    const sent = written else reason {
+        return .Err(.Network(reason = reason))
+    }
+    var current = sent
+    var scanner = newScanner()
+    while scanner.left > 0 {
+        const reading = current.More()
+        const read = $reading.wait()
+        const next = read else reason {
+            return .Err(.Network(reason = reason))
+        }
+        current = next
+        const state = scanner.scan(current.Held, current.From)
+        if state == .Damaged return .Err(.Protocol)
+    }
+    const found = readValue(current.Take(scanner.at)) else {
+        return .Err(.Protocol)
+    }
+    const answer { value isPush } = found
+    .Ok(asked { line = current value = value })
+}

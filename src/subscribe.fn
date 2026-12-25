@@ -1,0 +1,355 @@
+package redis
+
+import octets
+import std.text
+import stream
+import vec
+
+// What somebody published.
+struct Message {
+    // Holds the channel.
+    Channel String
+    // Holds the pattern that found the channel, or nothing.
+    Pattern String
+    // Holds the bytes.
+    Data octets.Octets
+}
+
+// What a subscription brings.
+enum Event {
+    // Holds what somebody published.
+    Published(message Message)
+    // The connection was lost and is there again. What was published in
+    // between is gone.
+    Gap
+}
+
+// Channels to listen to.
+struct Topics {
+    channels vec.Vec<String>
+    patterns vec.Vec<String>
+
+    // Adds a channel.
+    fn Channel(&self, name String) void {
+        self.channels.Push(text.Copy(name))
+    }
+
+    // Adds all channels that fit a pattern, such as `news.*`.
+    fn Pattern(&self, pattern String) void {
+        self.patterns.Push(text.Copy(pattern))
+    }
+
+    fn commands(self) vec.Vec<Command> {
+        var out = vec.New<Command>()
+        addNames("SUBSCRIBE", self.channels, &out)
+        addNames("PSUBSCRIBE", self.patterns, &out)
+        out
+    }
+}
+
+// Starts without channels.
+fn NewTopics() Topics {
+    Topics { channels = vec.New<String>() patterns = vec.New<String>() }
+}
+
+fn addNames(
+    word String,
+    names vec.Vec<String>,
+    &out vec.Vec<Command>
+) void {
+    if names.Len() == 0 {
+        return
+    }
+    var command = Of(word)
+    names.Each(fn(at usize, one String) void capture(&command) {
+        const longer = command.Text(one)
+        command = longer
+    })
+    out.Push($command)
+}
+
+// Listens to channels over a connection of its own.
+struct Subscription {
+    // Gives what comes, in order. When nobody takes it the server waits, and
+    // may end the connection after a while.
+    Events Receiver<Event>
+    // Holds the task that listens. It ends when this is dropped.
+    Listening Task<void>
+}
+
+// Connects and subscribes. The subscription lives through lost connections
+// until it is dropped.
+fn Subscribe(
+    config Config,
+    topics Topics
+) Task<Result<Subscription, Error>> {
+    var data = octets.New()
+    topics.commands().Each(fn(at usize, one Command) void capture(&data) {
+        one.write(&data)
+    })
+    const count = topics.channels.Len() + topics.patterns.Len()
+    spawn subscribe(config.Copy(), $data, count)
+}
+
+task subscribe(
+    $config Config,
+    $hello octets.Octets,
+    count usize
+) Result<Subscription, Error> {
+    if hello.Len() == 0 return .Err(.Unusable)
+    const opening = spawn enterTopics(config.Copy(), hello.Copy(), count)
+    const opened = $opening.wait()
+    const start = opened else reason {
+        return .Err(reason)
+    }
+    const Channel { sender receiver } = channel<Event>(64)
+    const listening = spawn keepListening(
+        $config,
+        $hello,
+        count,
+        $start,
+        $sender
+    )
+    .Ok(Subscription { Events = receiver Listening = listening })
+}
+
+task enterTopics(
+    $config Config,
+    $hello octets.Octets,
+    count usize
+) Result<own stream.Stream, Error> {
+    const opening = spawn enterServer($config)
+    const opened = $opening.wait()
+    const start = opened else reason {
+        return .Err(reason)
+    }
+    const writing = start.Write($hello)
+    const written = $writing.wait()
+    const next = written else reason {
+        return .Err(.Network(reason = reason))
+    }
+    const waiting = spawn confirmed($next, count)
+    const done = $waiting.wait()
+    done
+}
+
+// Waits until the server has confirmed each name. Messages may stand between
+// the answers, so all bytes stay where they are.
+task confirmed(
+    $start own stream.Stream,
+    count usize
+) Result<own stream.Stream, Error> {
+    var current = start
+    var scanner = newScanner()
+    var from = current.From
+    var left = count
+    while left > 0 {
+        const state = scanner.scan(current.Held, from)
+        if state == .Damaged return .Err(.Protocol)
+        if state == .Whole {
+            const end = from + scanner.at
+            const found = readValue(current.Held.Part(from, end)) else {
+                return .Err(.Protocol)
+            }
+            const reason = faultOf(found.value)
+            match reason {
+                Some(words): {
+                    return .Err(.Server(reason = words))
+                }
+                None: {}
+            }
+            if isConfirmation(found.value) {
+                left -= 1
+            }
+            from = end
+            scanner = newScanner()
+            continue
+        }
+        const reading = current.More()
+        const read = $reading.wait()
+        const next = read else reason {
+            return .Err(.Network(reason = reason))
+        }
+        current = next
+    }
+    .Ok(current)
+}
+
+fn isConfirmation(value Value) bool {
+    const items = value.Items() else {
+        return false
+    }
+    const kind = textAt(items, 0) else {
+        return false
+    }
+    kind == "subscribe" || kind == "psubscribe"
+}
+
+task keepListening(
+    $config Config,
+    $hello octets.Octets,
+    count usize,
+    $start own stream.Stream,
+    $events Sender<Event>
+) void {
+    const first = spawn listenOnce($start, events.clone())
+    const firstEnd = $first.wait()
+    var isWanted = firstEnd
+    var pause u64 = 100000000
+    while isWanted {
+        const resting = spawn rest(pause)
+        const rested = $resting.wait()
+        if !rested {
+            return
+        }
+        const opening = spawn enterTopics(config.Copy(), hello.Copy(), count)
+        const opened = $opening.wait()
+        match opened {
+            Err(reason): {
+                // The server may be away for long, so ask less and less often.
+                if pause < 5000000000 {
+                    pause *= 2
+                }
+            }
+            Ok(next): {
+                pause = 100000000
+                const sent = events.send(.Gap)
+                sent else {
+                    return
+                }
+                const again = spawn listenOnce($next, events.clone())
+                const end = $again.wait()
+                isWanted = end
+            }
+        }
+    }
+}
+
+// Waits for some time. Returns false when the task shall end instead.
+task rest(nanoseconds u64) bool {
+    const Channel { sender receiver } = channel<bool>(0)
+    var isDone = false
+    select {
+        const never = receiver.receive(): {
+            isDone = never
+        }
+        timeout nanoseconds: {
+            isDone = true
+        }
+        else error: {}
+    }
+    discard sender
+    isDone
+}
+
+// Passes events on until the connection ends. Returns whether somebody still
+// wants them.
+task listenOnce(
+    $start own stream.Stream,
+    $events Sender<Event>
+) bool {
+    const started = start.Listen()
+    const live = started else {
+        return true
+    }
+    const stream.Live { Stream Arrivals Listening } = live
+    var current = Stream
+    var scanner = newScanner()
+    var isAsked = false
+    while true {
+        var state = scanner.scan(current.Held, current.From)
+        while state == .Whole {
+            const found = readValue(current.Take(scanner.at)) else {
+                return true
+            }
+            scanner = newScanner()
+            const event = eventOf(found.value)
+            match event {
+                None: {}
+                Some(held): {
+                    const sent = events.send($held)
+                    sent else {
+                        return false
+                    }
+                }
+            }
+            state = scanner.scan(current.Held, current.From)
+        }
+        if state == .Damaged return true
+        select {
+            const arrival = Arrivals.receive(): {
+                const entering = current.Enter($arrival)
+                const entered = $entering.wait()
+                const next = entered else {
+                    return true
+                }
+                current = next
+                isAsked = false
+            }
+            timeout 30.seconds: {
+                // A server that is there answers this.
+                if isAsked return true
+                isAsked = true
+                var ping = octets.New()
+                Of("PING").write(&ping)
+                const writing = current.Write($ping)
+                const written = $writing.wait()
+                const next = written else {
+                    return true
+                }
+                current = next
+            }
+            else error: {
+                discard Listening
+                return true
+            }
+        }
+    }
+    true
+}
+
+// Reads a message. Other answers, such as those to `PING`, are none.
+fn eventOf(value Value) Option<Event> {
+    const items = value.Items() else {
+        return .None
+    }
+    const kind = textAt(items, 0) else {
+        return .None
+    }
+    if kind == "message" return messageOf(items, 1, "")
+    if kind != "pmessage" return .None
+    const pattern = textAt(items, 1) else {
+        return .None
+    }
+    messageOf(items, 2, pattern)
+}
+
+fn messageOf(
+    items vec.Vec<Value>,
+    from usize,
+    pattern String
+) Option<Event> {
+    const name = textAt(items, from) else {
+        return .None
+    }
+    const last = items.At(from + 1, copyValue) else {
+        return .None
+    }
+    const data = last.Data() else {
+        return .None
+    }
+    .Some(.Published(
+            message = Message {
+        Channel = name
+        Pattern = text.Copy(pattern)
+        Data = data
+    }
+        ))
+}
+
+fn textAt(items vec.Vec<Value>, index usize) Option<String> {
+    const one = items.At(index, copyValue) else {
+        return .None
+    }
+    one.Text()
+}

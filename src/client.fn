@@ -1,0 +1,425 @@
+package redis
+
+import octets
+import std.concurrent
+import std.text
+import std.time
+import stream
+import tls
+import uri
+import vec
+
+// Tells why a command has no answer.
+enum Error {
+    // The server refused it, for the reason given.
+    Server(reason String)
+    // The connection failed. The command may have been done or not.
+    Network(reason stream.Error)
+    // What came is not what a server of this kind says.
+    Protocol
+    // The address is not one of a server, or the client is gone.
+    Unusable
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    match error {
+        Server(reason): text.Copy(reason)
+        Network(reason): stream.Reason(reason)
+        Protocol: "the server speaks something else"
+        Unusable: "there is no such server"
+    }
+}
+
+fn copyError(error Error) Error {
+    match error {
+        Server(reason): .Server(reason = text.Copy(reason))
+        Network(reason): .Network(reason = copyReason(reason))
+        Protocol: .Protocol
+        Unusable: .Unusable
+    }
+}
+
+fn copyReason(reason stream.Error) stream.Error {
+    match reason {
+        InvalidAddress: .InvalidAddress
+        ResolveFailed: .ResolveFailed
+        Refused: .Refused
+        Closed: .Closed
+        Cancelled: .Cancelled
+        Timeout: .Timeout
+        TooLarge: .TooLarge
+        Io: .Io
+        Secure(words): .Secure(reason = text.Copy(words))
+    }
+}
+
+// Which server to use, and how.
+@concurrent.Transferable()
+struct Config {
+    // Holds the name or the address of the server.
+    Host String
+    // Holds the port, which is 6379 most of the time.
+    Port u64
+    // Holds the user, or nothing for the usual one.
+    User String
+    // Holds the password, or nothing when there is none.
+    Password String
+    // Holds the number of the database.
+    Database u64
+    // Holds the settings of TLS, when it is wanted.
+    Secure Option<tls.Config>
+    // Holds how long connecting, and each answer, may take.
+    Timeout time.Duration
+
+    // Returns the same settings once more.
+    fn Copy(self) Config {
+        Config {
+            Host = text.Copy(self.Host)
+            Port = self.Port
+            User = text.Copy(self.User)
+            Password = text.Copy(self.Password)
+            Database = self.Database
+            Secure = copySecure(self.Secure)
+            Timeout = self.Timeout
+        }
+    }
+}
+
+fn copySecure(config Option<tls.Config>) Option<tls.Config> {
+    match config {
+        Some(held): .Some(held.Copy())
+        None: .None
+    }
+}
+
+// Returns settings for a server on the usual port, without a password.
+fn At(host String) Config {
+    Config {
+        Host = text.Copy(host)
+        Port = 6379
+        User = ""
+        Password = ""
+        Database = 0
+        Secure = .None
+        Timeout = time.Seconds(30)
+    }
+}
+
+// Reads settings from an address, such as `redis://user:word@host:6379/0`.
+// With `rediss` there is TLS.
+fn FromAddress(address String) Option<Config> {
+    const found = uri.Parse(address) else {
+        return .None
+    }
+    const isSecure = found.Scheme == "rediss"
+    if !isSecure && found.Scheme != "redis" return .None
+    var out = At(found.Host())
+    if out.Host == "" return .None
+    const port = found.Port() else {
+        return .None
+    }
+    out.Port = port
+    if isSecure {
+        out.Secure = .Some(tls.To(out.Host))
+    }
+    const path = octets.FromText(found.Path)
+    if path.Len() > 1 {
+        const digits = path.Part(1, path.Len())
+        const number = countOf(digits) else {
+            return .None
+        }
+        if isNothing(digits) return .None
+        out.Database = number
+    }
+    out.User = found.Name()
+    out.Password = found.Password()
+    .Some(out)
+}
+
+// What came of a request.
+struct outcome {
+    result Result<vec.Vec<Value>, Error>
+}
+
+// What a task wants from the one that has the connection.
+struct request {
+    data octets.Octets
+    count usize
+    isWaiting bool
+    reply Sender<outcome>
+}
+
+// Sends commands for several tasks over one connection.
+@concurrent.Transferable()
+struct Handle {
+    requests Sender<request>
+
+    // Returns another handle to the same client, for another task.
+    fn Clone(self) Handle {
+        Handle { requests = self.requests.clone() }
+    }
+
+    // Sends a command and waits for the answer.
+    fn Do(self, $command Command) Task<Result<Value, Error>> {
+        spawn doOne(self.requests.clone(), $command)
+    }
+
+    // Sends commands at once, without waiting between them. Each one has its
+    // own answer, which may be a `Fault`.
+    fn Batch(
+        self,
+        commands vec.Vec<Command>
+    ) Task<Result<vec.Vec<Value>, Error>> {
+        const joined = join(commands)
+        spawn ask(self.requests.clone(), $joined)
+    }
+
+    // Sends commands that the server does all together, with nothing of others
+    // in between, or not at all when one of them is not a command.
+    fn Together(
+        self,
+        commands vec.Vec<Command>
+    ) Task<Result<vec.Vec<Value>, Error>> {
+        const joined = join(commands)
+        spawn together(self.requests.clone(), $joined)
+    }
+
+    // Returns what a key holds, or nothing.
+    fn Get(self, key String) Task<Result<Option<octets.Octets>, Error>> {
+        const command = Of("GET").Text(key)
+        spawn getOne(self.requests.clone(), $command)
+    }
+
+    // Puts bytes under a key.
+    fn Set(self, key String, value octets.Octets) Task<Result<void, Error>> {
+        const command = Of("SET").Text(key).Data(value)
+        spawn doPlain(self.requests.clone(), $command)
+    }
+
+    // Puts bytes under a key that goes away after some time.
+    fn SetFor(
+        self,
+        key String,
+        value octets.Octets,
+        life time.Duration
+    ) Task<Result<void, Error>> {
+        const milliseconds = life.Nanoseconds() / 1000000
+        const command = Of("SET").Text(key).Data(value).Text("PX")
+        const whole = command.Integer(milliseconds)
+        spawn doPlain(self.requests.clone(), $whole)
+    }
+
+    // Removes a key, and tells whether it was there.
+    fn Delete(self, key String) Task<Result<bool, Error>> {
+        const command = Of("DEL").Text(key)
+        spawn doCount(self.requests.clone(), $command)
+    }
+
+    // Tells the server a number to add to the one under a key, and returns the
+    // sum.
+    fn Increase(self, key String, by i64) Task<Result<i64, Error>> {
+        const command = Of("INCRBY").Text(key).Integer(by)
+        spawn doInteger(self.requests.clone(), $command)
+    }
+}
+
+// A client with one connection. It connects when the first command comes, and
+// again when the connection was lost. Commands of several tasks go out without
+// waiting for each other.
+struct Client {
+    serving Task<void>
+    // Sends commands. Give other tasks a clone of it.
+    Handle Handle
+}
+
+// Makes a client. Dropping it ends the connection.
+fn Open($config Config) Client {
+    const Channel { sender receiver } = channel<request>(64)
+    const serving = spawn serve($config, $receiver)
+    Client { serving = serving Handle = Handle { requests = sender } }
+}
+
+fn join(commands vec.Vec<Command>) batch {
+    var data = octets.New()
+    var isWaiting = false
+    commands.Each(
+        fn(at usize, one Command) void capture(&data, &isWaiting) {
+            one.write(&data)
+            isWaiting = isWaiting || one.isWaiting
+        }
+    )
+    batch { data = data count = commands.Len() isWaiting = isWaiting }
+}
+
+// Commands that are ready to go out.
+@concurrent.Transferable()
+struct batch {
+    data octets.Octets
+    count usize
+    isWaiting bool
+}
+
+task ask(
+    $requests Sender<request>,
+    $joined batch
+) Result<vec.Vec<Value>, Error> {
+    const batch { data count isWaiting } = joined
+    if count == 0 return .Ok(vec.New<Value>())
+    const Channel { sender receiver } = channel<outcome>(1)
+    const sent = requests.send(request {
+        data = data
+        count = count
+        isWaiting = isWaiting
+        reply = sender
+    })
+    sent else {
+        return .Err(.Unusable)
+    }
+    const received = receiver.receive()
+    const answer = received else {
+        return .Err(.Unusable)
+    }
+    const outcome { result } = answer
+    result
+}
+
+task doOne(
+    $requests Sender<request>,
+    $command Command
+) Result<Value, Error> {
+    var data = octets.New()
+    command.write(&data)
+    const single = batch {
+        data = data
+        count = 1
+        isWaiting = command.isWaiting
+    }
+    const asking = spawn ask($requests, $single)
+    const asked = $asking.wait()
+    const answers = asked else reason {
+        return .Err(reason)
+    }
+    firstOf(answers)
+}
+
+fn firstOf(answers vec.Vec<Value>) Result<Value, Error> {
+    const first = answers.At(0, copyValue) else {
+        return .Err(.Protocol)
+    }
+    const reason = faultOf(first) else {
+        return .Ok(first)
+    }
+    .Err(.Server(reason = reason))
+}
+
+fn faultOf(value Value) Option<String> {
+    match value {
+        Fault(reason): .Some(text.Copy(reason))
+        _: .None
+    }
+}
+
+task doPlain(
+    $requests Sender<request>,
+    $command Command
+) Result<void, Error> {
+    const asking = spawn doOne($requests, $command)
+    const asked = $asking.wait()
+    match asked {
+        Ok(value): .Ok
+        Err(reason): .Err(reason)
+    }
+}
+
+task getOne(
+    $requests Sender<request>,
+    $command Command
+) Result<Option<octets.Octets>, Error> {
+    const asking = spawn doOne($requests, $command)
+    const asked = $asking.wait()
+    const value = asked else reason {
+        return .Err(reason)
+    }
+    const data = value.Data()
+    .Ok(data)
+}
+
+task doInteger(
+    $requests Sender<request>,
+    $command Command
+) Result<i64, Error> {
+    const asking = spawn doOne($requests, $command)
+    const asked = $asking.wait()
+    const value = asked else reason {
+        return .Err(reason)
+    }
+    const number = value.Integer() else {
+        return .Err(.Protocol)
+    }
+    .Ok(number)
+}
+
+task doCount(
+    $requests Sender<request>,
+    $command Command
+) Result<bool, Error> {
+    const asking = spawn doInteger($requests, $command)
+    const asked = $asking.wait()
+    match asked {
+        Ok(count): .Ok(count > 0)
+        Err(reason): .Err(reason)
+    }
+}
+
+task together(
+    $requests Sender<request>,
+    $joined batch
+) Result<vec.Vec<Value>, Error> {
+    const batch { data count isWaiting } = joined
+    if count == 0 return .Ok(vec.New<Value>())
+    var whole = octets.New()
+    Of("MULTI").write(&whole)
+    whole.Add(data)
+    Of("EXEC").write(&whole)
+    const all = batch {
+        data = whole
+        count = count + 2
+        isWaiting = isWaiting
+    }
+    const asking = spawn ask($requests, $all)
+    const asked = $asking.wait()
+    const answers = asked else reason {
+        return .Err(reason)
+    }
+    lastItems(answers)
+}
+
+// Returns the answers of `EXEC`, or why it did nothing. The first fault says
+// more than the one of `EXEC`.
+fn lastItems(answers vec.Vec<Value>) Result<vec.Vec<Value>, Error> {
+    var first Option<String> = .None
+    answers.Each(fn(at usize, one Value) void capture(&first) {
+        match one {
+            Fault(reason): {
+                if first.IsNone() {
+                    first = .Some(text.Copy(reason))
+                }
+            }
+            _: {}
+        }
+    })
+    match first {
+        Some(reason): {
+            return .Err(.Server(reason = reason))
+        }
+        None: {}
+    }
+    const last = answers.At(answers.Len() - 1, copyValue) else {
+        return .Err(.Protocol)
+    }
+    const items = last.Items() else {
+        return .Err(.Protocol)
+    }
+    .Ok(items)
+}

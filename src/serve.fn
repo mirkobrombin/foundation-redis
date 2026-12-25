@@ -1,0 +1,288 @@
+package redis
+
+import octets
+import std.collections
+import std.time
+import stream
+import vec
+
+// A task that waits for answers.
+struct pending {
+    // Counts the answers that are still to come.
+    left usize
+    values vec.Vec<Value>
+    isWaiting bool
+    reply Sender<outcome>
+}
+
+// Connects whenever there is something to do, until all handles are gone.
+task serve($config Config, $requests Receiver<request>) void {
+    var inbox = requests
+    while true {
+        const received = inbox.receive()
+        const first = received else {
+            return
+        }
+        const opening = spawn enterServer(config.Copy())
+        const opened = $opening.wait()
+        match opened {
+            Err(reason): {
+                const request { data count isWaiting reply } = first
+                // The task may have gone in the meantime.
+                discard reply.send(outcome { result = .Err(reason) })
+            }
+            Ok(connected): {
+                const running = spawn run($connected, $first, $inbox)
+                const ended = $running.wait()
+                const next = ended else {
+                    return
+                }
+                inbox = next
+            }
+        }
+    }
+}
+
+// An answer that is ready, and the task that waits for it.
+struct delivery {
+    reply Sender<outcome>
+    result Result<vec.Vec<Value>, Error>
+}
+
+// What the task with the connection knows.
+struct desk {
+    scanner scanner
+    // Holds the task whose answers come now.
+    first Option<own pending>
+    isIdle bool
+    isWaiting bool
+    queue own collections.Queue<own pending>
+    ready own collections.Queue<own delivery>
+}
+
+// Sends requests and hands out answers until the connection ends. Returns the
+// inbox for the next one, or nothing when all handles are gone.
+task run(
+    $connected own stream.Stream,
+    $first request,
+    $requests Receiver<request>
+) Option<Receiver<request>> {
+    const usual = nanosecondsOf(connected.Timeout)
+    const started = connected.Listen()
+    const live = started else {
+        return .Some(requests)
+    }
+    const stream.Live { Stream Arrivals Listening } = live
+    var current = Stream
+    var inbox = requests
+    var desk = newDesk()
+    var out = octets.New()
+    desk.add($first, &out)
+    while true {
+        // Others may have asked in the meantime. All goes out at once.
+        var isGathering = out.Len() > 0
+        while isGathering {
+            select {
+                const more = inbox.receive(): desk.add($more, &out)
+                timeout 0.nanoseconds: {
+                    isGathering = false
+                }
+                else error: {
+                    isGathering = false
+                }
+            }
+            isGathering = isGathering && out.Len() < 65536
+        }
+        if out.Len() > 0 {
+            const writing = current.Write(out.Copy())
+            const written = $writing.wait()
+            out.Clear()
+            const next = written else reason {
+                const ending = spawn finish($desk, .Network(reason = reason))
+                $ending.wait()
+                return .Some(inbox)
+            }
+            current = next
+        }
+        const patience = desk.patience(usual)
+        select {
+            const more = inbox.receive(): desk.add($more, &out)
+            const arrival = Arrivals.receive(): {
+                const entering = current.Enter($arrival)
+                const entered = $entering.wait()
+                const next = entered else reason {
+                    const ending = spawn finish(
+                        $desk,
+                        .Network(reason = reason)
+                    )
+                    $ending.wait()
+                    return .Some(inbox)
+                }
+                current = next
+                if !desk.read(&current) {
+                    const ending = spawn finish($desk, .Protocol)
+                    $ending.wait()
+                    return .Some(inbox)
+                }
+            }
+            timeout patience: {
+                const ending = spawn finish(
+                    $desk,
+                    .Network(reason = .Timeout)
+                )
+                $ending.wait()
+                return .Some(inbox)
+            }
+            else error: {
+                // All handles are gone, so nobody waits any more.
+                discard Listening
+                return .None
+            }
+        }
+        const handing = spawn hand($desk.take())
+        $handing.wait()
+    }
+    .None
+}
+
+// Hands out what is ready, and tells the others why there is no more.
+task finish($from desk, $reason Error) void {
+    var desk = from
+    desk.fail($reason)
+    const handing = spawn hand($desk.take())
+    $handing.wait()
+}
+
+fn nanosecondsOf(duration time.Duration) u64 {
+    octets.Unsigned(duration.Nanoseconds())
+}
+
+methods desk {
+    // Takes a request into the queue, and its bytes into those that go out.
+    fn add(&self, $request request, &out octets.Octets) void {
+        const request { data count isWaiting reply } = request
+        out.Add(data)
+        const one = own pending {
+            left = count
+            values = vec.New<Value>()
+            isWaiting = isWaiting
+            reply = reply
+        }
+        if self.isIdle {
+            self.follow(.Some(one))
+        } else {
+            self.queue.Enqueue($one)
+        }
+    }
+
+    // Tells everybody who waits that there will be no answer.
+    fn fail(&self, $reason Error) void {
+        const first = replace self.first with .None
+        self.refuse($first, reason)
+        while !self.queue.IsEmpty() {
+            self.refuse(self.queue.Dequeue(), reason)
+        }
+    }
+
+    fn refuse(&self, $one Option<own pending>, reason Error) void {
+        const held = one else {
+            return
+        }
+        const pending { left values isWaiting reply } = held
+        self.ready.Enqueue(own delivery {
+            reply = reply
+            result = .Err(copyError(reason))
+        })
+    }
+
+    // Returns the answers that are ready.
+    fn take(&self) own collections.Queue<own delivery> {
+        replace self.ready with collections.NewQueue<own delivery>()
+    }
+
+    // Returns how long the next answer may take.
+    fn patience(self, usual u64) u64 {
+        const forever u64 = 4611686018427387904
+        if self.isIdle || self.isWaiting return forever
+        usual
+    }
+
+    // Reads all answers that are there. Returns false when one is damaged.
+    fn read(&self, &current stream.Stream) bool {
+        while current.Len() > 0 {
+            const state = self.scanner.scan(current.Held, current.From)
+            if state == .Short return true
+            if state == .Damaged return false
+            const data = current.Take(self.scanner.at)
+            self.scanner = newScanner()
+            const found = readValue($data) else {
+                return false
+            }
+            const answer { value isPush } = found
+            if !isPush && !self.answer($value) return false
+        }
+        true
+    }
+
+    // Gives an answer to the task that waits for it.
+    fn answer(&self, $value Value) bool {
+        const first = replace self.first with .None
+        const held = first else {
+            return false
+        }
+        const pending { left values isWaiting reply } = held
+        var all = values
+        all.Push($value)
+        if left > 1 {
+            self.first = .Some(own pending {
+                left = left - 1
+                values = all
+                isWaiting = isWaiting
+                reply = reply
+            })
+            return true
+        }
+        self.ready.Enqueue(own delivery { reply = reply result = .Ok(all) })
+        const next = self.queue.Dequeue()
+        self.follow($next)
+        true
+    }
+
+    // Puts the next task in front.
+    fn follow(&self, $next Option<own pending>) void {
+        match next {
+            None: {
+                self.isIdle = true
+            }
+            Some(held): {
+                self.isIdle = false
+                self.isWaiting = held.isWaiting
+                self.first = .Some(held)
+            }
+        }
+    }
+}
+
+fn newDesk() desk {
+    desk {
+        scanner = newScanner()
+        first = .None
+        isIdle = true
+        isWaiting = false
+        queue = collections.NewQueue<own pending>()
+        ready = collections.NewQueue<own delivery>()
+    }
+}
+
+// Sends answers to the tasks that wait for them.
+task hand($answers own collections.Queue<own delivery>) void {
+    var ready = answers
+    while !ready.IsEmpty() {
+        const next = ready.Dequeue() else {
+            return
+        }
+        const delivery { reply result } = next
+        // The task may have gone in the meantime.
+        discard reply.send(outcome { result = result })
+    }
+}

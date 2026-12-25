@@ -1,0 +1,75 @@
+package redis
+
+import octets
+import reals
+import std.concurrent
+import std.format
+
+// A command with what belongs to it.
+@concurrent.Transferable()
+struct Command {
+    parts octets.Octets
+    count usize
+    isWaiting bool
+}
+
+// Starts a command, such as `SET`. What belongs to it follows in a chain:
+// `Of("SET").Text(key).Data(value)`.
+fn Of(name String) Command {
+    const empty = Command {
+        parts = octets.New()
+        count = 0
+        isWaiting = false
+    }
+    empty.Text(name)
+}
+
+methods Command {
+    // Returns the command with some bytes added.
+    fn Data(self, data octets.Octets) Command {
+        var out = self.copy()
+        out.parts.AddText("$" + format.U64(u64.From(data.Len())) + "\r\n")
+        out.parts.Add(data)
+        out.parts.AddText("\r\n")
+        out.count += 1
+        out
+    }
+
+    // Returns the command with some text added. Nothing in it has a special
+    // meaning.
+    fn Text(self, words String) Command {
+        self.Data(octets.FromText(words))
+    }
+
+    // Returns the command with a whole number added.
+    fn Integer(self, value i64) Command {
+        self.Data(octets.FromText(format.I64(value)))
+    }
+
+    // Returns the command with a number added that may have a fraction.
+    fn Real(self, value f64) Command {
+        self.Data(octets.FromText(reals.Shortest(value)))
+    }
+
+    // Returns the command as one that the server may take any time to answer,
+    // such as `BLPOP`. Commands after it wait too, so give it a client of its
+    // own.
+    fn Waiting(self) Command {
+        var out = self.copy()
+        out.isWaiting = true
+        out
+    }
+
+    fn copy(self) Command {
+        Command {
+            parts = self.parts.Copy()
+            count = self.count
+            isWaiting = self.isWaiting
+        }
+    }
+
+    fn write(self, &out octets.Octets) void {
+        out.AddText("*" + format.U64(u64.From(self.count)) + "\r\n")
+        out.Add(self.parts)
+    }
+}

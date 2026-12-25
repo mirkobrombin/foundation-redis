@@ -1,0 +1,317 @@
+package redis
+
+import fakeserver
+import octets
+import std.format
+import std.text
+import vec
+
+fn started($script fakeserver.Script) fakeserver.Server {
+    const out = fakeserver.Start($script) else reason {
+        panic(reason)
+    }
+    out
+}
+
+// Starts a script with what a server of version 7 says first.
+fn welcome() fakeserver.Script {
+    var script = fakeserver.NewScript()
+    script.ExpectText("*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n")
+    script.SendText(
+        "%2\r\n$6\r\nserver\r\n$5\r\nredis\r\n$5\r\nproto\r\n:3\r\n"
+    )
+    script
+}
+
+fn configOf(port u64) Config {
+    var out = At("127.0.0.1")
+    out.Port = port
+    out
+}
+
+fn did(client Client, $command Command) Value {
+    const asking = client.Handle.Do($command)
+    const out = $asking.wait() else reason {
+        panic(Reason(reason))
+    }
+    out
+}
+
+fn failed(client Client, $command Command) String {
+    const asking = client.Handle.Do($command)
+    match $asking.wait() {
+        Ok(value): "nothing"
+        Err(reason): Reason(reason)
+    }
+}
+
+test "commands are answered" {
+    var script = welcome()
+    script.ExpectText("*3\r\n$3\r\nSET\r\n$1\r\na\r\n$4\r\nx\r\ny\r\n")
+    script.SendText("+OK\r\n")
+    script.ExpectText("*2\r\n$3\r\nGET\r\n$1\r\na\r\n")
+    script.SendText("$4\r\nx\r\ny\r\n")
+    script.ExpectText("*2\r\n$3\r\nGET\r\n$1\r\nb\r\n")
+    script.SendText("_\r\n")
+    script.ExpectText("*3\r\n$6\r\nINCRBY\r\n$1\r\nn\r\n$2\r\n-4\r\n")
+    script.SendText(":38\r\n")
+    script.ExpectText("*2\r\n$3\r\nDEL\r\n$1\r\na\r\n")
+    script.SendText(":1\r\n")
+    script.ExpectText("*1\r\n$4\r\nNOPE\r\n")
+    script.SendText("-ERR unknown command\r\n")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = Open(configOf(Port))
+    const setting = client.Handle.Set("a", octets.FromText("x\r\ny"))
+    $setting.wait() else reason {
+        panic(Reason(reason))
+    }
+    const getting = client.Handle.Get("a")
+    const got = $getting.wait() else reason {
+        panic(Reason(reason))
+    }
+    const data = got else {
+        panic("nothing")
+    }
+    expect(data.Equal(octets.FromText("x\r\ny")))
+    const missing = client.Handle.Get("b")
+    const none = $missing.wait() else reason {
+        panic(Reason(reason))
+    }
+    expect(none.IsNone())
+    const adding = client.Handle.Increase("n", -4)
+    const sum = $adding.wait() else reason {
+        panic(Reason(reason))
+    }
+    expect(sum == 38)
+    const deleting = client.Handle.Delete("a")
+    const wasThere = $deleting.wait() else reason {
+        panic(Reason(reason))
+    }
+    expect(wasThere && failed(client, Of("NOPE")) == "ERR unknown command")
+    expect($Done.wait() == "")
+}
+
+test "the client says who it is" {
+    var script = fakeserver.NewScript()
+    script.ExpectText("*5\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n")
+    script.ExpectText("$7\r\ndefault\r\n$4\r\nword\r\n")
+    script.SendText("*0\r\n")
+    script.ExpectText("*2\r\n$6\r\nSELECT\r\n$1\r\n4\r\n")
+    script.SendText("+OK\r\n")
+    script.ExpectText("*1\r\n$4\r\nPING\r\n")
+    script.SendText("+PONG\r\n")
+    // The next one is a server of version 5.
+    script.Leave()
+    script.ExpectText("*5\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n")
+    script.ExpectText("$4\r\nanna\r\n$4\r\nword\r\n")
+    script.SendText("-ERR unknown command `HELLO`\r\n")
+    script.ExpectText("*3\r\n$4\r\nAUTH\r\n$4\r\nanna\r\n$4\r\nword\r\n")
+    script.SendText("-ERR wrong password\r\n")
+    const fakeserver.Server { Host Port Done } = started($script)
+    var config = configOf(Port)
+    config.Password = "word"
+    config.Database = 4
+    const client = Open(config.Copy())
+    expect(textOf(did(client, Of("PING"))) == "PONG")
+    config.User = "anna"
+    const other = Open($config)
+    expect(failed(other, Of("PING")) == "ERR wrong password")
+    expect($Done.wait() == "")
+}
+
+fn textOf(value Value) String {
+    const out = value.Text() else {
+        return "none"
+    }
+    out
+}
+
+test "a lost connection is made again" {
+    var script = welcome()
+    script.ExpectText("*1\r\n$4\r\nPING\r\n")
+    script.SendText("+PO")
+    script.Leave()
+    script.ExpectText("*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n")
+    script.SendText("*0\r\n")
+    script.ExpectText("*1\r\n$4\r\nPING\r\n")
+    script.SendText("+PONG\r\n")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = Open(configOf(Port))
+    expect(failed(client, Of("PING")) == "the connection has ended")
+    expect(textOf(did(client, Of("PING"))) == "PONG")
+    expect($Done.wait() == "")
+}
+
+test "several commands go together" {
+    var script = welcome()
+    script.ExpectText("*1\r\n$1\r\nA\r\n*1\r\n$1\r\nB\r\n")
+    script.SendText(":1\r\n-ERR no\r\n")
+    script.ExpectText("*1\r\n$5\r\nMULTI\r\n*1\r\n$1\r\nA\r\n*1\r\n$1\r\nB\r\n")
+    script.ExpectText("*1\r\n$4\r\nEXEC\r\n")
+    script.SendText("+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n:1\r\n:2\r\n")
+    script.ExpectText("*1\r\n$5\r\nMULTI\r\n*1\r\n$1\r\nA\r\n*1\r\n$1\r\nB\r\n")
+    script.ExpectText("*1\r\n$4\r\nEXEC\r\n")
+    script.SendText("+OK\r\n+QUEUED\r\n-ERR no B\r\n-EXECABORT failed\r\n")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = Open(configOf(Port))
+    var commands = vec.New<Command>()
+    commands.Push(Of("A"))
+    commands.Push(Of("B"))
+    const batch = client.Handle.Batch(commands)
+    const answers = $batch.wait() else reason {
+        panic(Reason(reason))
+    }
+    expect(shown(.List(items = answers)) == "[1 !ERR no]")
+    const all = client.Handle.Together(commands)
+    const both = $all.wait() else reason {
+        panic(Reason(reason))
+    }
+    expect(shown(.List(items = both)) == "[1 2]")
+    const last = client.Handle.Together(commands)
+    match $last.wait() {
+        Ok(value): panic("it was done")
+        Err(reason): expect(Reason(reason) == "ERR no B")
+    }
+    expect($Done.wait() == "")
+}
+
+// Writes a value in a short way.
+fn shown(value Value) String {
+    match value {
+        Null: "null"
+        Bool(held): "yes" if held else "no"
+        Integer(held): format.I64(held)
+        Real(held): textOf(value) + "."
+        Data(held): textOf(value)
+        List(items): "[" + allShown(items) + "]"
+        Map(items): "{" + allShown(items) + "}"
+        Fault(reason): "!" + reason
+    }
+}
+
+fn allShown(items vec.Vec<Value>) String {
+    var out = ""
+    items.Each(fn(at usize, one Value) void capture(&out) {
+        if at > 0 {
+            out += " "
+        }
+        out += shown(one)
+    })
+    out
+}
+
+// Reads an answer that comes byte by byte.
+fn read(words String) String {
+    const all = octets.FromText(words)
+    var data = octets.FromText("??")
+    var scanner = newScanner()
+    var at usize = 0
+    var state = scanner.scan(data, 2)
+    while at < all.Len() && state == .Short {
+        data.Push(all.At(at))
+        at += 1
+        state = scanner.scan(data, 2)
+    }
+    if state != .Whole return "bad" if state == .Damaged else "short"
+    if at < all.Len() return "early"
+    const found = readValue(data.Part(2, data.Len())) else {
+        return "bad"
+    }
+    shown(found.value)
+}
+
+test "answers of all kinds are read" {
+    expect(read("*3\r\n:1\r\n*-1\r\n$-1\r\n") == "[1 null null]")
+    expect(read("%1\r\n+a\r\n~2\r\n#t\r\n#f\r\n") == "{a [yes no]}")
+    expect(read("*2\r\n,2.5\r\n,1e3\r\n") == "[2.5. 1000.]")
+    expect(read(",-inf\r\n") != "bad" && read("$0\r\n\r\n") == "")
+    expect(read("=8\r\ntxt:abcd\r\n") == "abcd")
+    expect(read("!5\r\nERR x\r\n") == "!ERR x")
+    expect(read("(123456789012345678901\r\n") == "123456789012345678901")
+    expect(read("|1\r\n+ttl\r\n:9\r\n*1\r\n+x\r\n") == "[x]")
+    expect(read(">2\r\n+message\r\n+x\r\n") == "[message x]")
+}
+
+test "what is no answer is refused" {
+    expect(read("*x\r\n") == "bad" && read("$-2\r\n") == "bad")
+    expect(read("hello\r\n") == "bad" && read(":1\n") == "bad")
+    expect(read("$3\r\nabcde") == "bad" && read("#x\r\n") == "bad")
+    expect(read("$9999999999\r\n") == "bad" && read("*2\r\n:1\r\n") == "short")
+    var deep = ""
+    var at = 0
+    while at < 100 {
+        deep += "*1\r\n"
+        at += 1
+    }
+    expect(read(deep + ":1\r\n") == "bad")
+}
+
+task collect($subscription Subscription, count usize) String {
+    const Subscription { Events Listening } = subscription
+    var out = ""
+    var left = count
+    while left > 0 {
+        const received = Events.receive()
+        const event = received else {
+            return out + "end"
+        }
+        match event {
+            Gap: {
+                out += "gap "
+            }
+            Published(message): {
+                out += message.Channel + "/" + message.Pattern + "/" +
+                    message.Data.Hex() + " "
+            }
+        }
+        left -= 1
+    }
+    discard Listening
+    out
+}
+
+test "a subscription lives on" {
+    const ask = "*2\r\n$9\r\nSUBSCRIBE\r\n$1\r\na\r\n*2\r\n$10\r\n" +
+        "PSUBSCRIBE\r\n$1\r\n*\r\n"
+    const first = ">3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n"
+    const second = ">3\r\n$10\r\npsubscribe\r\n$1\r\n*\r\n:2\r\n"
+    const plain = ">3\r\n$7\r\nmessage\r\n$1\r\na\r\n$2\r\nhi\r\n"
+    const found = ">4\r\n$8\r\npmessage\r\n$1\r\n*\r\n$1\r\nb\r\n$1\r\n!\r\n"
+    var script = welcome()
+    script.ExpectText(ask)
+    // A message may come before the server has confirmed all.
+    script.SendText(first + plain + second + found)
+    script.Leave()
+    script.ExpectText("*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n")
+    script.SendText("*0\r\n")
+    script.ExpectText(ask)
+    script.SendText(first + second + plain)
+    const fakeserver.Server { Host Port Done } = started($script)
+    var topics = NewTopics()
+    topics.Channel("a")
+    topics.Pattern("*")
+    const subscribing = Subscribe(configOf(Port), topics)
+    const subscription = $subscribing.wait() else reason {
+        panic(Reason(reason))
+    }
+    const collecting = spawn collect($subscription, 4)
+    expect($collecting.wait() == "a//6869 b/*/21 gap a//6869 ")
+    expect($Done.wait() == "")
+}
+
+test "settings come from an address" {
+    const address = "redis://anna:a%3Ab%2540@db.example:7000/4"
+    const found = FromAddress(address) else {
+        panic("no settings")
+    }
+    expect(found.Host == "db.example" && found.Port == 7000)
+    expect(found.User == "anna" && found.Password == "a:b%40")
+    expect(found.Database == 4 && found.Secure.IsNone())
+    const safe = FromAddress("rediss://db.example") else {
+        panic("no settings")
+    }
+    expect(safe.Port == 6379 && safe.Secure.IsSome() && safe.User == "")
+    expect(FromAddress("http://db.example").IsNone())
+    expect(FromAddress("redis://db.example/x").IsNone())
+    expect(text.ByteLen(safe.Password) == 0)
+}
